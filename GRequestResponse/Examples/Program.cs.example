@@ -1,0 +1,82 @@
+using ApiDefaults.Extensions;
+using ApiDefaults.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
+using System.Net;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// ── 1. Serilog — call before anything else ───────────────────────────────────
+builder.Host.UseApiDefaultsLogging(appName: "MyApi", logFolder: "logs");
+
+// ── 2. Register services ─────────────────────────────────────────────────────
+builder.Services.AddControllers();
+builder.Services.AddApiDefaults(
+
+    configureErrors: opts =>
+    {
+        opts.ExposeExceptionDetails = builder.Environment.IsDevelopment();
+        // opts.AddMapping<NotFoundException>(HttpStatusCode.NotFound, "Resource not found");
+    },
+
+    configureLogging: opts =>
+    {
+        opts.LogRequestBody = builder.Environment.IsDevelopment();
+        opts.SkipPaths.Add("/swagger");
+    },
+
+    configureRateLimiting: opts =>
+    {
+        // Global default — fixed window, 100 req/min, per IP or authenticated user
+        opts.DefaultPolicy = RateLimitPolicy.FixedWindow(
+            permitLimit: 100,
+            window:      TimeSpan.FromMinutes(1),
+            target:      RateLimitTarget.Both);
+
+        // Stricter sliding window for auth endpoints
+        opts.AddSlidingWindow(
+            name:              "auth",
+            permitLimit:       10,
+            window:            TimeSpan.FromMinutes(1),
+            segmentsPerWindow: 4,
+            target:            RateLimitTarget.IpAddress);
+
+        // Token bucket for an upload endpoint — allows bursts up to 5, refills 1/sec
+        opts.AddTokenBucket(
+            name:                 "upload",
+            tokenLimit:           5,
+            tokensPerPeriod:      1,
+            replenishmentPeriod:  TimeSpan.FromSeconds(1),
+            queueLimit:           2,
+            target:               RateLimitTarget.User);
+
+        // Custom user ID resolution (e.g. from a non-standard claim)
+        // opts.UserKeyResolver = ctx => ctx.User.FindFirst("client_id")?.Value;
+    }
+);
+
+var app = builder.Build();
+
+// ── 3. Middleware pipeline ────────────────────────────────────────────────────
+app.UseApiDefaults(); // ErrorHandling → Correlation → RateLimiting → RequestLogging
+
+app.MapControllers();
+app.Run();
+
+
+// ── Usage in controllers ──────────────────────────────────────────────────────
+//
+// Apply a named policy to a specific endpoint:
+//
+//   [HttpPost("login")]
+//   [EnableRateLimiting("auth")]
+//   public IActionResult Login(...) { }
+//
+//   [HttpPost("upload")]
+//   [EnableRateLimiting("upload")]
+//   public IActionResult Upload(...) { }
+//
+// Opt out of the default policy for a specific endpoint:
+//
+//   [HttpGet("health")]
+//   [DisableRateLimiting]
+//   public IActionResult Health() => Ok();
